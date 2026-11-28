@@ -1,38 +1,63 @@
-//! The tray icon: plain Win32 (no UI framework) so it costs almost nothing while it sits there.
+//! The tray icon: plain Win32 (no UI framework) so it costs almost nothing while it sits there; on Linux a
+//! StatusNotifierItem (ksni) with the same menu, and desktop notifications for the balloons.
 //! Opens the window, starts a fix, restarts Steam, and tells you when something needs you.
 
 use crate::diag::steam;
-use crate::win::wide;
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
+#[cfg(windows)]
+use crate::win::wide;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, Ordering};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::CreateMutexW;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::*;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(target_os = "linux")]
+#[path = "linux/tray.rs"]
+mod sni;
+#[cfg(target_os = "linux")]
+pub use sni::{balloon, run, set_tip};
+
+#[cfg(windows)]
 const WM_TRAY: u32 = WM_APP + 1;
+#[cfg(windows)]
 const ID_OPEN: usize = 1;
+#[cfg(windows)]
 const ID_FIX: usize = 2;
+#[cfg(windows)]
 const ID_RESTART: usize = 3;
+#[cfg(windows)]
 const ID_EXIT: usize = 4;
 
+#[cfg(windows)]
 static HWND_: AtomicIsize = AtomicIsize::new(0);
+#[cfg(windows)]
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(windows)]
 fn hwnd() -> HWND { HWND_.load(Ordering::SeqCst) as HWND }
 
+#[cfg(windows)]
 unsafe fn icon() -> HICON {
     let h = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     if h.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { h as HICON }
 }
 
+#[cfg(windows)]
 fn copy_into(dst: &mut [u16], s: &str) {
     let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
     dst[..w.len()].copy_from_slice(&w);
     dst[w.len()] = 0;
 }
 
+#[cfg(windows)]
 unsafe fn nid() -> NOTIFYICONDATAW {
     let mut n: NOTIFYICONDATAW = std::mem::zeroed();
     n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -41,6 +66,7 @@ unsafe fn nid() -> NOTIFYICONDATAW {
     n
 }
 
+#[cfg(windows)]
 unsafe fn add_icon() {
     let mut n = nid();
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -50,6 +76,7 @@ unsafe fn add_icon() {
     Shell_NotifyIconW(NIM_ADD, &n);
 }
 
+#[cfg(windows)]
 pub fn set_tip(text: &str) {
     unsafe {
         let mut n = nid();
@@ -59,6 +86,7 @@ pub fn set_tip(text: &str) {
     }
 }
 
+#[cfg(windows)]
 pub fn balloon(title: &str, text: &str, warn: bool) {
     unsafe {
         let mut n = nid();
@@ -79,7 +107,7 @@ fn restart_steam() {
 }
 
 /// From the menu: you asked for it, but a game would be closed too, so ask first.
-fn restart_steam_from_menu() {
+pub(crate) fn restart_steam_from_menu() {
     if steam::confirm_if_game() { restart_steam(); }
 }
 
@@ -111,6 +139,7 @@ mod tests {
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == TASKBAR_CREATED.load(Ordering::SeqCst) && msg != 0 { add_icon(); return 0; }
     match msg {
@@ -190,6 +219,7 @@ fn watch() {
     }
 }
 
+#[cfg(windows)]
 pub fn run() -> i32 {
     unsafe {
         let name = wide("Local\\RustyDPI.Tray");

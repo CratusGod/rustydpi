@@ -418,6 +418,11 @@ struct Shared {
 type S = Arc<Mutex<Shared>>;
 
 pub fn run() -> i32 {
+    // One window per user: a second start just ends (Wayland doesn't let one app raise another's window).
+    // A copy handing over to the installed one may still be closing: wait for it briefly.
+    #[cfg(target_os = "linux")]
+    let Some(_lock) = (0..20).find_map(|i| { if i > 0 { std::thread::sleep(Duration::from_millis(100)); } crate::win::single_instance("window") }) else { return 0 };
+    #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -428,13 +433,21 @@ pub fn run() -> i32 {
             return 0;
         }
     }
+    // Wayland app id / X11 class: matches the .desktop file (StartupWMClass), so docks group it and
+    // window rules can name it.
+    // The platform must exist before the app id can be set.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = slint::BackendSelector::new().select();
+        let _ = slint::set_xdg_app_id("rustydpi");
+    }
     let Ok(w) = MainWindow::new() else {
         crate::win::message_box("RustyDPI couldn't open its window. RustyDPI itself keeps working in the background.", "RustyDPI", 0x30);
         return 1;
     };
     let s: S = Arc::new(Mutex::new(Shared::default()));
-    w.set_about_text(format!("RustyDPI {} · MIT licence · DPI bypass by zapret (MIT) and WinDivert (LGPL) · UI by Slint.\nData folder: {}",
-        crate::engine::VERSION, crate::paths::Paths::default_paths().data_dir.display()).into());
+    w.set_about_text(format!("RustyDPI {} · MIT licence · DPI bypass by zapret (MIT){} · UI by Slint.\nData folder: {}",
+        crate::engine::VERSION, if cfg!(windows) { " and WinDivert (LGPL)" } else { "" }, crate::paths::Paths::default_paths().data_dir.display()).into());
     wire(&w, &s);
     let args: Vec<String> = std::env::args().collect();
     let page_arg = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)).cloned();
@@ -464,7 +477,9 @@ pub fn run() -> i32 {
     });
 
     // Dark title bar once the window exists.
+    #[cfg(windows)]
     let weak = w.as_weak();
+    #[cfg(windows)]
     slint::Timer::single_shot(Duration::from_millis(200), move || {
         let _ = weak;
         unsafe {
@@ -491,6 +506,7 @@ pub fn run() -> i32 {
 /// waking the screen), it asks for a repaint, the renderer finds nothing changed, and the
 /// unchanged parts show garbage: often the game that was on top, so the window looks see-through.
 /// Watch for a real repaint request from Windows and force a full redraw then.
+#[cfg(windows)]
 mod repaint_fix {
     use super::MainWindow;
     use std::cell::RefCell;
@@ -553,7 +569,7 @@ fn wire(w: &MainWindow, s: &S) {
         let (installed, up) = { let g = s.lock().unwrap(); (g.installed, g.service_up) };
         if !installed { install(&w, s); }
         else if up { send(&w, s, "fix", None); }
-        else { spawn(&w, s, "Repairing... accept the Windows prompt", |_| { crate::win::run_elevated("--install"); }); }
+        else { spawn(&w, s, &format!("Repairing... {PROMPT}"), |_| { crate::win::run_elevated("--install"); }); }
     });
     on!(on_nav, |w, s, p: i32| {
         if p == 2 && s.lock().unwrap().checks.is_none() { run_diagnosis(&w, s); }
@@ -618,7 +634,7 @@ fn wire(w: &MainWindow, s: &S) {
     });
     on!(on_uninstall, |w, s| {
         if crate::win::message_box("Remove RustyDPI? Steam goes back to how it was before (blocked, if your network blocks it).", "RustyDPI", 0x31) == 1 {
-            spawn(&w, s, "Uninstalling... accept the Windows prompt", |_| {
+            spawn(&w, s, &format!("Uninstalling... {PROMPT}"), |_| {
                 if crate::win::run_elevated("--uninstall --quiet") == 0 { let _ = slint::invoke_from_event_loop(|| { let _ = slint::quit_event_loop(); }); }
             });
         }
@@ -634,14 +650,23 @@ fn set_sites(w: &MainWindow, s: &S, list: Vec<String>, cmd: &'static str, site: 
     });
 }
 
+/// What the elevation prompt asks of you.
+#[cfg(windows)]
+const PROMPT: &str = "accept the Windows prompt";
+#[cfg(not(windows))]
+const PROMPT: &str = "enter your password when asked";
+
 fn install(w: &MainWindow, s: &S) {
-    spawn(w, s, "Installing... accept the Windows prompt", |s| {
+    spawn(w, s, &format!("Installing... {PROMPT}"), |s| {
         let code = crate::win::run_elevated("--install");
         if code != 0 {
             s.lock().unwrap().message = Some(if code == -1 { "Installation was cancelled.".into() } else { format!("Installation failed (code {code}).") });
             return;
         }
         let exe = crate::paths::Paths::default_paths().exe();
+        // The installer ran as root and can't start your tray; start it here, as you.
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new(&exe).arg("--tray").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
         if !crate::installer::running_from_install_dir() {
             // Continue in the installed copy and close this one (e.g. the copy in Downloads).
             let _ = slint::invoke_from_event_loop(move || {
@@ -657,7 +682,7 @@ fn run_diagnosis(w: &MainWindow, s: &S) {
     spawn(w, s, "", |s| {
         let mut checks: Vec<DiagCheck> = Vec::new();
         let dc = |id: &str, title: &str, detail: &str, label: &str| DiagCheck { id: id.into(), title: title.into(), level: Level::Fail, detail: detail.into(), fix: Some(fixes::INSTALL.into()), fix_label: Some(label.into()),
-            help: format!("Click {label} and accept the Windows prompt. If it keeps happening, restart the PC.") };
+            help: format!("Click {label} and {PROMPT}. If it keeps happening, restart the {}.", if cfg!(windows) { "PC" } else { "computer" }) };
         if !installed() { checks.push(dc("install", "RustyDPI", "Not installed.", "Install")); }
         else {
             match crate::ipc::send("diagnose", None, Duration::from_secs(60)) {
@@ -698,6 +723,23 @@ fn do_fix(w: &MainWindow, s: &S, fix: String) {
     });
 }
 
+/// Linux: wl-copy (Wayland) or xclip / xsel (X11), whichever is there.
+#[cfg(not(windows))]
+fn set_clipboard(text: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let tools: &[(&str, &[&str])] = if wayland { &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"])] } else { &[("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])] };
+    for (exe, args) in tools {
+        if let Ok(mut c) = Command::new(exe).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            if let Some(mut i) = c.stdin.take() { let _ = i.write_all(text.as_bytes()); }
+            let _ = c.wait();
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
 fn set_clipboard(text: &str) {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;

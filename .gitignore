@@ -5,3 +5,4 @@
 /vendor/zapret/*.sys
 /vendor/zapret/*.bin
 /test-results
+/vendor/zapret/nfqws

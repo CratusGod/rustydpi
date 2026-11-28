@@ -1,4 +1,5 @@
 fn main() {
+    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/rustydpi.ico");
@@ -12,4 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/rustydpi.ico");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=vendor/zapret");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && !std::path::Path::new("vendor/zapret/nfqws").exists() {
+        panic!("vendor/zapret/nfqws is missing: run tools/fetch-zapret.sh first");
+    }
 }
