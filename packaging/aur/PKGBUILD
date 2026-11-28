@@ -15,11 +15,14 @@ provides=('rustydpi')
 conflicts=('rustydpi')
 install=rustydpi.install
 options=('!strip' '!debug')
-source=("rustydpi-$pkgver::$url/releases/download/v$pkgver/rustydpi-linux-x86_64")
-sha256sums=('SKIP')
+source=("rustydpi-$pkgver::$url/releases/download/v$pkgver/rustydpi-linux-x86_64"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/CratusGod/rustydpi/v$pkgver/LICENSE")
+sha256sums=('5f03a9ba1bd45d4f5aff81037ee067487e206b42b0743b3f9cb02f03c7cf5988'
+            '159e233883012069640d32b100042037e6665fb6b20deff98f26804a0146e105')
 
 package() {
   chmod +x "rustydpi-$pkgver"
   # The program lays out its own files (program, embedded zapret nfqws, unit, menu entries, icon).
   "./rustydpi-$pkgver" --stage "$pkgdir"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
