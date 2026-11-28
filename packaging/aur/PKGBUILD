@@ -1,0 +1,25 @@
+# Maintainer: CratusGod <https://github.com/CratusGod>
+pkgname=rustydpi-bin
+pkgver=4.1.0
+pkgrel=1
+pkgdesc="Unblocks Steam and the websites you choose on networks that block them (hosts pinning + zapret DPI bypass)"
+arch=('x86_64')
+url="https://github.com/CratusGod/rustydpi"
+license=('MIT')
+depends=('nftables' 'systemd' 'glibc' 'gcc-libs' 'fontconfig' 'libxkbcommon')
+optdepends=('zenity: questions and messages from the window'
+            'libnotify: tray notices'
+            'wl-clipboard: Copy report on Wayland'
+            'xclip: Copy report on X11')
+provides=('rustydpi')
+conflicts=('rustydpi')
+install=rustydpi.install
+options=('!strip' '!debug')
+source=("rustydpi-$pkgver::$url/releases/download/v$pkgver/rustydpi-linux-x86_64")
+sha256sums=('SKIP')
+
+package() {
+  chmod +x "rustydpi-$pkgver"
+  # The program lays out its own files (program, embedded zapret nfqws, unit, menu entries, icon).
+  "./rustydpi-$pkgver" --stage "$pkgdir"
+}

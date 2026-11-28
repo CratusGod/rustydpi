@@ -1,7 +1,7 @@
-//! The Windows service (LocalSystem): runs checks on a schedule and on triggers (start, network
+//! The service (a Windows service as LocalSystem, or a systemd service as root on Linux): runs checks on a schedule and on triggers (start, network
 //! change, resume, requests from the window), keeps winws alive, and answers over the named pipe.
 
-use crate::bypass::{Runner, WinwsRunner};
+use crate::bypass::{BypassRunner, Runner};
 use crate::config::Config;
 use crate::engine::{Engine, RunKind, RunReport};
 use crate::ipc::{Request, Response, ServiceStatus};
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const SERVICE_NAME: &str = "RustyDPI";
 
 /// What gets checked: config.json (or the built-in config) plus the user's settings (Steam on or off,
@@ -46,7 +47,7 @@ struct Shared {
 pub struct Core {
     paths: Paths,
     log: Log,
-    runner: WinwsRunner,
+    runner: BypassRunner,
     relay: crate::relay::Relay,
     shared: Mutex<Shared>,
     wake: Condvar,
@@ -59,7 +60,7 @@ impl Core {
         let _ = std::fs::create_dir_all(&paths.data_dir);
         let last = std::fs::read_to_string(paths.status()).ok().and_then(|s| serde_json::from_str(&s).ok());
         Arc::new(Core {
-            log: Log::new(Some(paths.log()), false), runner: WinwsRunner::new(paths.bypass()), relay: crate::relay::Relay::new(), paths,
+            log: Log::new(Some(paths.log()), false), runner: BypassRunner::new(paths.bypass()), relay: crate::relay::Relay::new(), paths,
             shared: Mutex::new(Shared { last, ..Default::default() }), wake: Condvar::new(), stop: AtomicBool::new(false), settings_lock: Mutex::new(()),
         })
     }
@@ -371,12 +372,15 @@ impl Core {
 
 // ---- Windows service glue ----
 
+#[cfg(windows)]
 windows_service::define_windows_service!(ffi_service_main, service_main);
 
+#[cfg(windows)]
 pub fn run_dispatcher() -> Result<(), String> {
     windows_service::service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
 fn service_main(_args: Vec<std::ffi::OsString>) {
     use windows_service::service::*;
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -407,7 +411,56 @@ fn service_main(_args: Vec<std::ffi::OsString>) {
     let _ = h.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()));
 }
 
+#[cfg(windows)]
 type ServiceStatus_ = windows_service::service::ServiceStatus;
+
+// ---- Linux: a foreground daemon that systemd runs (rustydpi.service) ----
+
+/// Runs until SIGTERM/SIGINT. systemd restarts it if it crashes (Restart=on-failure).
+#[cfg(target_os = "linux")]
+pub fn run_dispatcher() -> Result<(), String> {
+    if !crate::win::is_admin() { return Err("the service must run as root (it edits /etc/hosts and the firewall)".into()); }
+    let log_path = Paths::default_paths().log();
+    std::panic::set_hook(Box::new(move |info| {
+        Log::new(Some(log_path.clone()), false).error(&format!("RustyDPI crashed: {info}. systemd restarts the service in a few seconds."));
+    }));
+    // Block the stop signals before any thread starts, so every thread inherits the mask and only
+    // sigwait below receives them.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { libc::sigaddset(&mut set, sig); }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let core = Core::new(Paths::default_paths());
+    let threads = core.start();
+    let c = core.clone();
+    std::thread::spawn(move || watch_resume(&c));
+    let mut sig = 0;
+    unsafe { libc::sigwait(&set, &mut sig) };
+    core.shutdown(threads);
+    Ok(())
+}
+
+/// Seconds the machine has spent suspended since boot: CLOCK_BOOTTIME counts sleep, CLOCK_MONOTONIC doesn't.
+#[cfg(target_os = "linux")]
+fn slept_secs() -> i64 {
+    let get = |id| unsafe { let mut t: libc::timespec = std::mem::zeroed(); libc::clock_gettime(id, &mut t); t.tv_sec as i64 };
+    get(libc::CLOCK_BOOTTIME) - get(libc::CLOCK_MONOTONIC)
+}
+
+/// Linux has no service power event without D-Bus: notice a resume when the sleep counter jumps.
+#[cfg(target_os = "linux")]
+fn watch_resume(core: &Core) {
+    let mut last = slept_secs();
+    while !core.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_secs(5));
+        let now = slept_secs();
+        if now - last > 10 { core.on_resume(); }
+        last = now;
+    }
+}
 
 #[cfg(test)]
 mod tests {

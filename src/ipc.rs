@@ -1,5 +1,5 @@
 //! Messages between the window/tray (run as the user) and the service (runs as SYSTEM),
-//! over a local named pipe. Any signed-in user may ask for status or a check; the only text a command
+//! over a local named pipe (Windows) or a Unix socket (Linux). Any signed-in user may ask for status or a check; the only text a command
 //! takes is a list of site names, each validated as a host name before use.
 
 use crate::diag::DiagCheck;
@@ -9,7 +9,14 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Duration;
 
+#[cfg(windows)]
 pub const PIPE: &str = r"\\.\pipe\RustyDPI.v4";
+
+/// The service's socket. `RUSTYDPI_SOCKET` points it elsewhere (the --service-test sandbox, tests).
+#[cfg(unix)]
+pub fn socket_path() -> std::path::PathBuf {
+    std::env::var_os("RUSTYDPI_SOCKET").map(Into::into).unwrap_or_else(|| "/run/rustydpi/rustydpi.sock".into())
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -43,6 +50,7 @@ pub fn send(cmd: &str, flag: Option<bool>, timeout: Duration) -> Option<Response
     send_request(Request { cmd: cmd.into(), flag, sites: None }, timeout)
 }
 
+#[cfg(windows)]
 pub fn send_request(req: Request, timeout: Duration) -> Option<Response> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -69,6 +77,7 @@ pub fn send_request(req: Request, timeout: Duration) -> Option<Response> {
 }
 
 /// The pipe server. `handle` answers each request; runs until `stop` is set.
+#[cfg(windows)]
 pub fn serve(stop: &std::sync::atomic::AtomicBool, handle: &(dyn Fn(Request) -> Response + Sync)) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::*;
@@ -117,4 +126,91 @@ pub fn serve(stop: &std::sync::atomic::AtomicBool, handle: &(dyn Fn(Request) -> 
 }
 
 /// Unblocks a server waiting in ConnectNamedPipe (used when the service stops).
+#[cfg(windows)]
 pub fn poke() { let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE); }
+
+// ---- Linux: the same one-line JSON exchange over a Unix socket ----
+
+#[cfg(unix)]
+pub fn send_request(req: Request, timeout: Duration) -> Option<Response> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = (|| -> Option<Response> {
+            let mut s = std::os::unix::net::UnixStream::connect(socket_path()).ok()?;
+            let mut line = serde_json::to_string(&req).ok()?;
+            line.push('\n');
+            s.write_all(line.as_bytes()).ok()?;
+            let mut out = String::new();
+            BufReader::new(s.take(8 * 1024 * 1024)).read_line(&mut out).ok()?;
+            serde_json::from_str(&out).ok()
+        })();
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+/// The socket server. Like the Windows pipe, any local user may connect (mode 0666): every command is
+/// either read-only or a fixed action, and site names are validated. Remote access is impossible.
+#[cfg(unix)]
+pub fn serve(stop: &std::sync::atomic::AtomicBool, handle: &(dyn Fn(Request) -> Response + Sync)) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::Ordering;
+    let path = socket_path();
+    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::remove_file(&path);
+    let listener = loop {
+        match std::os::unix::net::UnixListener::bind(&path) {
+            Ok(l) => break l,
+            Err(_) if !stop.load(Ordering::SeqCst) => std::thread::sleep(Duration::from_secs(1)),
+            Err(_) => return,
+        }
+    };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+    std::thread::scope(|sc| {
+        for conn in listener.incoming() {
+            if stop.load(Ordering::SeqCst) { break; }
+            let Ok(conn) = conn else { continue };
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
+            sc.spawn(move || {
+                let mut line = String::new();
+                if BufReader::new((&conn).take(16 * 1024)).read_line(&mut line).is_err() { return; }
+                let resp = match serde_json::from_str::<Request>(&line) {
+                    Ok(req) => handle(req),
+                    Err(_) => Response { ok: false, error: Some("bad request".into()), ..Default::default() },
+                };
+                if let Ok(mut out) = serde_json::to_string(&resp) {
+                    out.push('\n');
+                    let _ = (&conn).write_all(out.as_bytes());
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Unblocks the server waiting in accept (used when the service stops).
+#[cfg(unix)]
+pub fn poke() { let _ = std::os::unix::net::UnixStream::connect(socket_path()); }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn round_trip_over_the_socket() {
+        let dir = std::env::temp_dir().join(format!("rdpi-ipc-{}", std::process::id()));
+        std::env::set_var("RUSTYDPI_SOCKET", dir.join("s.sock"));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| serve(&stop, &|r| Response { ok: r.cmd == "status", ..Default::default() }));
+            let mut got = None;
+            for _ in 0..50 { got = send("status", None, Duration::from_secs(2)); if got.is_some() { break; } std::thread::sleep(Duration::from_millis(50)); }
+            assert!(got.expect("answer").ok);
+            assert!(!send("nope", None, Duration::from_secs(2)).unwrap().ok);
+            stop.store(true, Ordering::SeqCst);
+            poke();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

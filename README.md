@@ -89,12 +89,51 @@ A check takes 5–10 seconds, every 30 minutes. After a restart, the bypass that
 
 Optional: `C:\ProgramData\RustyDPI\config.json` (admins only) overrides the built-in [`assets/default-config.json`](assets/default-config.json): the Steam hosts to check, seed servers, DNS resolvers, bypass domain lists and timings.
 
+## Linux
+
+RustyDPI runs on Linux too (Arch and other systemd distributions, x86-64). It does the same job the same way: it pins working servers in `/etc/hosts`, runs zapret's DPI bypass (`nfqws`, from the same official zapret release) for just the sites that need it, and falls back to the driverless relay. A systemd service does the work, and the window and tray talk to it over `/run/rustydpi/rustydpi.sock`.
+
+Install the release build (x86-64):
+
+```sh
+curl -LO https://github.com/CratusGod/rustydpi/releases/latest/download/rustydpi-linux-x86_64
+chmod +x rustydpi-linux-x86_64
+sudo ./rustydpi-linux-x86_64 --install   # copies itself to /opt/rustydpi and starts the service
+rustydpi --status                        # or open RustyDPI from the app menu
+sudo rustydpi --uninstall                # removes everything, hosts entries and firewall table included
+```
+
+On Arch you can use the AUR package instead: `yay -S rustydpi-bin`, then `sudo systemctl enable --now rustydpi`. Or build it yourself:
+
+```sh
+git clone https://github.com/CratusGod/rustydpi && cd rustydpi
+packaging/linux/install.sh      # builds, then asks for sudo to install
+packaging/linux/uninstall.sh
+```
+
+- **Needs:** `nftables` (the `nft` command) and systemd. Building also needs Rust, and `curl` plus `bsdtar` to fetch zapret. Optional: `zenity` (questions in the window), `libnotify` (tray notices), and `wl-clipboard` or `xclip` (Copy report).
+- **Where things are:** the program and `nfqws` are in `/opt/rustydpi`, the settings and log are in `/var/lib/rustydpi`, and there's a link at `/usr/local/bin/rustydpi`. Logs also go to `journalctl -u rustydpi`.
+- **The bypass:** RustyDPI adds one nftables table of its own (`inet rustydpi`). It queues only outgoing TCP 80/443 and UDP 443, skips LAN addresses and RustyDPI's own probes, and `nfqws` changes only connections to the sites in its list. Check it with `sudo nft list table inet rustydpi`. A firewall reload that flushes all tables (for example `nft flush ruleset`) removes it, and the next check puts it back.
+- **DNS:** with systemd-resolved, RustyDPI reads the real upstream servers (`/run/systemd/resolve/resolv.conf`), not the local stub, and flushes resolved's cache after it changes `/etc/hosts`. Browsers with Secure DNS on (Chrome, Firefox and Firefox-based browsers like Zen) ignore `/etc/hosts`, and Diagnose says so.
+- **The tray** is a StatusNotifierItem, so it shows in KDE, waybar, Quickshell bars and GNOME with the AppIndicator extension. It starts at sign-in through `/etc/xdg/autostart`. Desktops that don't run XDG autostart need `rustydpi --tray` added to their own autostart list.
+- **Updates:** the Update tab downloads the new release, checks it against `SHA256SUMS.txt`, and installs it, the same as on Windows. The tray restarts itself on the new version. With the AUR package, update through pacman/yay instead.
+
 ## Build
+
+Windows:
 
 ```powershell
 .\tools\fetch-zapret.ps1     # official zapret release, hash-checked
 cargo test --release
 cargo build --release        # target\release\rustydpi.exe
+```
+
+Linux:
+
+```sh
+tools/fetch-zapret.sh        # official zapret release (nfqws), hash-checked
+cargo test --release
+cargo build --release        # target/release/rustydpi
 ```
 
 Releases are built by GitHub Actions from a `v*` tag.

@@ -291,7 +291,7 @@ impl<'a> Engine<'a> {
         // Hosts file.
         let new_pins: BTreeMap<String, Option<String>> = evals.iter().map(|e| (e.t.name.clone(), e.new_pin.clone())).collect();
         let current = hosts::read_text(&self.paths.hosts).0;
-        let new_text = hosts::render(&split.other, &new_pins, &names);
+        let new_text = hosts::render_nl(&split.other, &new_pins, &names, hosts::ending(&current));
         report.hosts_changed = new_text != current;
         // Compared with what the hosts file held (relay pins included): only a real change needs a Steam restart.
         let was = if split.saw_block { &split.pins } else { &current_pins };
@@ -679,7 +679,7 @@ impl<'a> Engine<'a> {
         let names = self.names();
         let (cur, enc) = hosts::read_text(&self.paths.hosts);
         let split = hosts::split(&hosts::to_lines(&cur), &names);
-        let text = hosts::render(&split.other, &BTreeMap::new(), &names);
+        let text = hosts::render_nl(&split.other, &BTreeMap::new(), &names, hosts::ending(&cur));
         if text == cur { return Ok(false); }
         hosts::write(&self.paths.hosts, &self.paths.backups(), &text, enc)?;
         self.net.flush_dns();

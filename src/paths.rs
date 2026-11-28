@@ -4,16 +4,28 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(windows)]
+pub const EXE_NAME: &str = "RustyDPI.exe";
+#[cfg(not(windows))]
+pub const EXE_NAME: &str = "rustydpi";
+
 #[derive(Clone, Debug)]
 pub struct Paths { pub install_dir: PathBuf, pub data_dir: PathBuf, pub hosts: PathBuf }
 
 impl Paths {
+    #[cfg(windows)]
     pub fn default_paths() -> Paths {
         let pf = std::env::var("ProgramW6432").or_else(|_| std::env::var("ProgramFiles")).unwrap_or_else(|_| "C:\\Program Files".into());
         let pd = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
         Paths { install_dir: Path::new(&pf).join("RustyDPI"), data_dir: Path::new(&pd).join("RustyDPI"), hosts: crate::hosts::system_path() }
     }
-    pub fn exe(&self) -> PathBuf { self.install_dir.join("RustyDPI.exe") }
+    /// Linux: the program in /opt/rustydpi (the installer links /usr/local/bin/rustydpi to it), its
+    /// data in /var/lib/rustydpi, and the system's /etc/hosts.
+    #[cfg(target_os = "linux")]
+    pub fn default_paths() -> Paths {
+        Paths { install_dir: PathBuf::from("/opt/rustydpi"), data_dir: PathBuf::from("/var/lib/rustydpi"), hosts: crate::hosts::system_path() }
+    }
+    pub fn exe(&self) -> PathBuf { self.install_dir.join(EXE_NAME) }
     pub fn zapret_dir(&self) -> PathBuf { self.install_dir.join("zapret") }
     pub fn config(&self) -> PathBuf { self.data_dir.join("config.json") }
     pub fn state(&self) -> PathBuf { self.data_dir.join("state.json") }

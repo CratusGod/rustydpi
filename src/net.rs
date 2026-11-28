@@ -5,7 +5,9 @@ use crate::config::Config;
 use crate::dns;
 use crate::state::NetworkId;
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
 pub trait Net: Sync {
@@ -54,7 +56,14 @@ impl Net for RealNet<'_> {
     }
 
     fn flush_dns(&self) {
+        #[cfg(windows)]
         if self.flush { crate::win::run_hidden("ipconfig.exe", &["/flushdns"]); }
+        // systemd-resolved (and nscd, where used) cache answers; /etc/hosts itself is read fresh.
+        #[cfg(not(windows))]
+        if self.flush {
+            crate::win::run_hidden("resolvectl", &["flush-caches"]);
+            if crate::win::which("nscd") { crate::win::run_hidden("nscd", &["-i", "hosts"]); }
+        }
     }
 
     fn detect_network(&self) -> NetworkId { detect_network() }
@@ -84,6 +93,7 @@ fn doh_a(url: &str, name: &str) -> Vec<String> {
 pub struct Adapter { pub name: String, pub description: String, pub up: bool, pub dns: Vec<String>, pub gateways: Vec<String> }
 
 /// IPv4 adapters with their DNS servers and gateways (GetAdaptersAddresses).
+#[cfg(windows)]
 pub fn adapters() -> Vec<Adapter> {
     let mut out = Vec::new();
     let mut len: u32 = 32 * 1024;
@@ -115,6 +125,7 @@ pub fn adapters() -> Vec<Adapter> {
     out
 }
 
+#[cfg(windows)]
 unsafe fn pwstr(p: *const u16) -> String {
     if p.is_null() { return String::new(); }
     let mut n = 0;
@@ -122,6 +133,7 @@ unsafe fn pwstr(p: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
 }
 
+#[cfg(windows)]
 unsafe fn sockaddr_v4(sa: *const windows_sys::Win32::Networking::WinSock::SOCKADDR) -> Option<String> {
     if sa.is_null() || (*sa).sa_family != AF_INET { return None; }
     let sin = &*(sa as *const SOCKADDR_IN);
@@ -129,8 +141,59 @@ unsafe fn sockaddr_v4(sa: *const windows_sys::Win32::Networking::WinSock::SOCKAD
     Some(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]))
 }
 
+/// Network interfaces (/sys/class/net) with their IPv4 default gateways (/proc/net/route). The system's
+/// DNS servers go on the interfaces that have a gateway: Linux keeps them per system, not per adapter.
+#[cfg(target_os = "linux")]
+pub fn adapters() -> Vec<Adapter> {
+    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let dns = linux_dns_servers();
+    let Ok(dir) = std::fs::read_dir("/sys/class/net") else { return vec![] };
+    let mut out: Vec<Adapter> = dir.flatten().filter_map(|e| {
+        let name = e.file_name().to_str()?.to_string();
+        if name == "lo" { return None; }
+        let state = std::fs::read_to_string(e.path().join("operstate")).unwrap_or_default();
+        // Tunnels (WireGuard, tun) report "unknown" while working; real NICs report "up".
+        let up = matches!(state.trim(), "up" | "unknown") && std::fs::read_to_string(e.path().join("carrier")).map(|c| c.trim() == "1").unwrap_or(false);
+        let gateways = default_gateways(&routes, &name);
+        let dns = if gateways.is_empty() { vec![] } else { dns.clone() };
+        let kind = if e.path().join("wireless").exists() { "Wi-Fi" } else if e.path().join("device").exists() { "Ethernet" } else { "virtual" };
+        Some(Adapter { description: format!("{name} ({kind})"), name, up, dns, gateways })
+    }).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// `/proc/net/route` lines for `iface` whose destination is 0.0.0.0/0; addresses are little-endian hex.
+#[cfg(target_os = "linux")]
+pub fn default_gateways(routes: &str, iface: &str) -> Vec<String> {
+    routes.lines().skip(1).filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() < 8 || f[0] != iface || f[1] != "00000000" || f[7] != "00000000" { return None; }
+        let g = u32::from_str_radix(f[2], 16).ok()?;
+        (g != 0).then(|| { let b = g.to_le_bytes(); format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]) })
+    }).collect()
+}
+
+/// The upstream DNS servers (IPv4). With systemd-resolved, /etc/resolv.conf names its local stub, which
+/// also answers from /etc/hosts; the engine needs what DNS says *without* the hosts file, so it reads
+/// resolved's list of real upstream servers instead.
+#[cfg(target_os = "linux")]
+pub fn linux_dns_servers() -> Vec<String> {
+    let parse = |text: &str| -> Vec<String> {
+        text.lines().filter_map(|l| l.trim().strip_prefix("nameserver")).map(|v| v.trim().to_string())
+            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().map(|a| !a.is_loopback()).unwrap_or(false)).collect()
+    };
+    for f in ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"] {
+        let v = parse(&std::fs::read_to_string(f).unwrap_or_default());
+        if !v.is_empty() { return dedup(v); }
+    }
+    vec![]
+}
+
 /// DNS servers Windows is using right now (adapters that are up and have a gateway).
 pub fn system_dns_servers() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if !adapters().iter().any(|a| a.up && !a.gateways.is_empty()) { return linux_dns_servers(); }
     let mut v = Vec::new();
     for a in adapters().into_iter().filter(|a| a.up && !a.gateways.is_empty()) {
         for d in a.dns { if !v.contains(&d) { v.push(d); } }

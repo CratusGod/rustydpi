@@ -21,10 +21,20 @@ pub struct Split {
     pub had_legacy: bool,
 }
 
+#[cfg(not(windows))]
+pub fn system_path() -> PathBuf { PathBuf::from("/etc/hosts") }
+
+#[cfg(windows)]
 pub fn system_path() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     Path::new(&root).join("System32").join("drivers").join("etc").join("hosts")
 }
+
+/// Line ending the hosts file is written with (Windows' hosts uses CRLF, Linux' LF).
+#[cfg(windows)]
+pub const NL: &str = "\r\n";
+#[cfg(not(windows))]
+pub const NL: &str = "\n";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Enc { Utf8, Ansi }
@@ -90,7 +100,14 @@ pub fn foreign_entries(other: &[String], names: &[String]) -> Vec<String> {
     found
 }
 
-pub fn render(other: &[String], pins: &BTreeMap<String, Option<String>>, order: &[String]) -> String {
+/// The line ending `text` already uses (CRLF if any line has one), else the system's. Keeping it means a
+/// hosts file is only rewritten when its content changes.
+pub fn ending(text: &str) -> &'static str { if text.contains("\r\n") { "\r\n" } else if text.contains('\n') { "\n" } else { NL } }
+
+#[cfg(test)]
+pub fn render(other: &[String], pins: &BTreeMap<String, Option<String>>, order: &[String]) -> String { render_nl(other, pins, order, NL) }
+
+pub fn render_nl(other: &[String], pins: &BTreeMap<String, Option<String>>, order: &[String], nl: &str) -> String {
     let mut o: Vec<String> = other.to_vec();
     while o.last().map(|l| l.trim().is_empty()).unwrap_or(false) { o.pop(); }
     let names: Vec<&String> = order.iter().filter(|n| matches!(pins.get(*n), Some(Some(_)))).collect();
@@ -100,7 +117,7 @@ pub fn render(other: &[String], pins: &BTreeMap<String, Option<String>>, order: 
         for n in names { o.push(format!("{}\t{}", pins[n].as_ref().unwrap(), n)); }
         o.push(END_MARK.into());
     }
-    if o.is_empty() { String::new() } else { o.join("\r\n") + "\r\n" }
+    if o.is_empty() { String::new() } else { o.join(nl) + nl }
 }
 
 fn encode(text: &str, enc: Enc) -> Vec<u8> {
@@ -224,14 +241,23 @@ mod tests {
     }
 
     #[test]
-    fn renders_block_at_end_crlf() {
+    fn keeps_the_files_line_endings() {
+        assert_eq!(ending("a\r\nb\r\n"), "\r\n");
+        assert_eq!(ending("a\nb\n"), "\n");
+        assert_eq!(ending(""), NL);
+        let lines = vec!["127.0.0.1 localhost".to_string()];
+        assert_eq!(render_nl(&lines, &BTreeMap::new(), &names(), "\r\n"), "127.0.0.1 localhost\r\n");
+    }
+
+    #[test]
+    fn renders_block_at_end_with_system_line_endings() {
         let s = split(&sample(), &names());
         let mut pins = BTreeMap::new();
         pins.insert("store.steampowered.com".to_string(), Some("42.119.186.138".to_string()));
         pins.insert("api.steampowered.com".to_string(), None);
         let text = render(&s.other, &pins, &names());
-        assert!(text.ends_with(&format!("{END_MARK}\r\n")));
-        assert!(!text.replace("\r\n", "").contains('\n'));
+        assert!(text.ends_with(&format!("{END_MARK}{NL}")));
+        assert!(!text.replace(NL, "").contains('\n'));
         assert!(text.contains("42.119.186.138\tstore.steampowered.com"));
         assert!(!text.contains("api.steampowered.com"));
         assert!(!text.contains(LEGACY_TAG));

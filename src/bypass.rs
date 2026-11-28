@@ -1,8 +1,10 @@
-//! The DPI bypass for the sites that need it: zapret's winws, strategies, host lists, and the strategy test.
+//! The DPI bypass for the sites that need it: zapret's winws (Windows) or nfqws + nftables (Linux),
+//! strategies, host lists, and the strategy test.
 
 use crate::config::Target;
 use crate::probe::{ProbeResult, Prober};
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -28,6 +30,7 @@ pub const STRATEGIES: &[Strategy] = &[
 pub fn find(id: Option<&str>) -> Option<&'static Strategy> { id.and_then(|id| STRATEGIES.iter().find(|s| s.id == id)) }
 
 /// The zapret files RustyDPI ships (official v72.13 release) with their SHA-256.
+#[cfg(windows)]
 pub const ZAPRET_FILES: &[(&str, &str, &[u8])] = &[
     ("winws.exe", "a14bff1df6234ea555d2e0c61b589f0707c0b12d6c9b7eeccda76012154996e8", include_bytes!("../vendor/zapret/winws.exe")),
     ("cygwin1.dll", "103104a52e5293ce418944725df19e2bf81ad9269b9a120d71d39028e821499b", include_bytes!("../vendor/zapret/cygwin1.dll")),
@@ -39,11 +42,24 @@ pub const ZAPRET_FILES: &[(&str, &str, &[u8])] = &[
     ("WINDIVERT-LICENSE.txt", "", include_bytes!("../vendor/zapret/WINDIVERT-LICENSE.txt")),
 ];
 
+/// The zapret files RustyDPI ships on Linux (official v72.13 release, `binaries/linux-x86_64`), fetched by
+/// tools/fetch-zapret.sh, with their SHA-256.
+#[cfg(target_os = "linux")]
+pub const ZAPRET_FILES: &[(&str, &str, &[u8])] = &[
+    ("nfqws", "f34615964d7321650197cd69d3f7cbfdaabe8118b5a0d57c6e41dccdff658999", include_bytes!("../vendor/zapret/nfqws")),
+    ("tls_clienthello_www_google_com.bin", "936c2bee4cfb80aa3c426b2dcbcc834b3fbcd1adb17172959dc569c73a14275c", include_bytes!("../vendor/zapret/tls_clienthello_www_google_com.bin")),
+    ("quic_initial_www_google_com.bin", "f4589c57749f956bb30538197a521d7005f8b0a8723b4707e72405e51ddac50a", include_bytes!("../vendor/zapret/quic_initial_www_google_com.bin")),
+    ("ZAPRET-LICENSE.txt", "", include_bytes!("../vendor/zapret/ZAPRET-LICENSE.txt")),
+];
+
 #[derive(Clone, Debug)]
 pub struct BypassFiles { pub zapret: PathBuf, pub lists: PathBuf }
 
 impl BypassFiles {
+    #[cfg(windows)]
     pub fn winws(&self) -> PathBuf { self.zapret.join("winws.exe") }
+    #[cfg(target_os = "linux")]
+    pub fn nfqws(&self) -> PathBuf { self.zapret.join("nfqws") }
     pub fn fake_tls(&self) -> PathBuf { self.zapret.join("tls_clienthello_www_google_com.bin") }
     pub fn fake_quic(&self) -> PathBuf { self.zapret.join("quic_initial_www_google_com.bin") }
     pub fn host_list(&self) -> PathBuf { self.lists.join("bypass.txt") }
@@ -72,6 +88,14 @@ pub fn extract(dir: &std::path::Path) -> Result<(), String> {
         }
         if !ok { return Err(format!("{n}: {last}")); }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (n, _, _) in ZAPRET_FILES {
+            let mode = if n.ends_with(".bin") || n.ends_with(".txt") { 0o644 } else { 0o755 };
+            let _ = std::fs::set_permissions(dir.join(n), std::fs::Permissions::from_mode(mode));
+        }
+    }
     Ok(())
 }
 
@@ -83,6 +107,7 @@ pub const PROBE_TTL: u32 = 117;
 /// The WinDivert filter winws builds for `--wf-tcp=80,443 --wf-udp=443` (zapret v72 `wf_make_filter`),
 /// plus one clause that skips IPv4 packets with [`PROBE_TTL`]. winws adds its own prolog and the
 /// filter that skips LAN addresses around it.
+#[cfg(windows)]
 pub fn filter_part() -> String {
     format!(
         "(outbound and (ipv6 or ip.TTL != {PROBE_TTL}) and (!tcp or tcp.Syn or tcp.Rst or tcp.Fin or tcp.PayloadLength>0) \
@@ -101,7 +126,13 @@ pub fn build_args(s: &Strategy, f: &BypassFiles, overrides: &BTreeMap<String, St
     let tls = f.fake_tls().display().to_string();
     let tcp = |s: &Strategy| s.tcp.iter().map(|x| x.replace("{tls}", &tls)).collect::<Vec<_>>();
     let mut a: Vec<String> = vec![
+        #[cfg(windows)]
         format!("--wf-raw-part={}", filter_part()),
+        // Linux: nftables (see `nft::ruleset`) queues the packets; nfqws marks the ones it sends itself.
+        #[cfg(target_os = "linux")]
+        format!("--qnum={}", nft::QNUM),
+        #[cfg(target_os = "linux")]
+        format!("--dpi-desync-fwmark={:#x}", nft::FWMARK),
         "--filter-udp=443".into(), hl.clone(), ex.clone(),
         "--dpi-desync=fake".into(), "--dpi-desync-repeats=6".into(), format!("--dpi-desync-fake-quic={}", f.fake_quic().display()),
     ];
@@ -161,9 +192,17 @@ pub trait Runner: Sync {
     fn current_args(&self) -> Option<Vec<String>> { None }
 }
 
+/// The runner the service uses on this system.
+#[cfg(windows)]
+pub type BypassRunner = WinwsRunner;
+#[cfg(target_os = "linux")]
+pub type BypassRunner = NfqwsRunner;
+
 /// Runs winws.exe as a child process inside a kill-on-close job object, so it never outlives us.
+#[cfg(windows)]
 pub struct WinwsRunner { files: BypassFiles, child: Mutex<Option<Child>>, out: Arc<Mutex<String>>, job: Mutex<isize>, args: Mutex<Vec<String>> }
 
+#[cfg(windows)]
 impl WinwsRunner {
     pub fn new(files: BypassFiles) -> Self { WinwsRunner { files, child: Mutex::new(None), out: Arc::new(Mutex::new(String::new())), job: Mutex::new(0), args: Mutex::new(vec![]) } }
 
@@ -185,6 +224,7 @@ impl WinwsRunner {
     }
 }
 
+#[cfg(windows)]
 impl Drop for WinwsRunner {
     fn drop(&mut self) {
         self.stop();
@@ -195,12 +235,14 @@ impl Drop for WinwsRunner {
 
 /// A stopped WinDivert driver entry (left by CDPI UI or another tool, or disabled) makes winws fail with
 /// "The service cannot be started". Nothing needs a stopped entry: delete it and winws registers its own.
+#[cfg(windows)]
 pub fn clear_stale_driver() {
     if crate::diag::windivert_driver_path().is_none() { return; }
     let running = crate::win::run_hidden_output("sc.exe", &["query", "WinDivert"]).map(|o| o.contains("RUNNING")).unwrap_or(true);
     if !running { crate::win::run_hidden("sc.exe", &["delete", "WinDivert"]); }
 }
 
+#[cfg(windows)]
 impl Runner for WinwsRunner {
     fn is_running(&self) -> bool {
         let mut c = self.child.lock().unwrap();
@@ -220,19 +262,7 @@ impl Runner for WinwsRunner {
             .creation_flags(crate::win::CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("winws.exe could not start: {e}"))?;
         self.assign_job(&child);
-        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
-            let out = self.out.clone();
-            std::thread::spawn(move || {
-                let mut pipe = pipe;
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = pipe.read(&mut buf) {
-                    if n == 0 { break; }
-                    let mut o = out.lock().unwrap();
-                    o.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if o.len() > 16000 { let cut = o.len() - 8000; *o = o[o.ceil_char_boundary(cut)..].to_string(); }
-                }
-            });
-        }
+        capture_output(&mut child, &self.out);
         // winws exits within a moment if WinDivert can't load or an option is wrong.
         for _ in 0..15 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -252,6 +282,145 @@ impl Runner for WinwsRunner {
 
     fn stop(&self) {
         if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Keeps the last ~8-16 KB of a child's stdout and stderr.
+fn capture_output(child: &mut Child, out: &Arc<Mutex<String>>) {
+    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+        let out = out.clone();
+        std::thread::spawn(move || {
+            let mut pipe = pipe;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 { break; }
+                let mut o = out.lock().unwrap();
+                o.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if o.len() > 16000 { let cut = o.len() - 8000; *o = o[o.ceil_char_boundary(cut)..].to_string(); }
+            }
+        });
+    }
+}
+
+/// The nftables side of the Linux bypass: one table of RustyDPI's own, so it never touches other rules.
+#[cfg(target_os = "linux")]
+pub mod nft {
+    use super::PROBE_TTL;
+
+    pub const TABLE: &str = "rustydpi";
+    /// The NFQUEUE nfqws reads. Not zapret's default (200), so a separate zapret install doesn't collide.
+    pub const QNUM: u16 = 7117;
+    /// nfqws marks the packets it sends itself; they must not be queued again.
+    pub const FWMARK: u32 = 0x4000_0000;
+
+    /// Queues what winws' filter diverts on Windows: outgoing TCP 80/443 and UDP 443 (the first packets
+    /// of each connection, where the TLS ClientHello and QUIC Initial are), and incoming SYN-ACK/RST/FIN
+    /// from those ports. LAN and loopback (the driverless relay) are skipped, as are RustyDPI's own
+    /// probes (IPv4 TTL [`PROBE_TTL`]). `bypass`: if nfqws isn't running, packets pass untouched.
+    pub fn ruleset() -> String {
+        format!(
+"table inet {TABLE} {{
+	set lan4 {{ type ipv4_addr; flags interval; elements = {{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }} }}
+	set lan6 {{ type ipv6_addr; flags interval; elements = {{ ::1/128, fc00::/7, fe80::/10, ff00::/8 }} }}
+	chain out {{
+		type filter hook postrouting priority mangle; policy accept;
+		meta mark & {FWMARK:#x} != 0 return
+		ip daddr @lan4 return
+		ip6 daddr @lan6 return
+		ip ttl {PROBE_TTL} return
+		tcp dport {{ 80, 443 }} ct original packets 1-6 queue flags bypass to {QNUM}
+		udp dport 443 ct original packets 1-6 queue flags bypass to {QNUM}
+	}}
+	chain in {{
+		type filter hook prerouting priority filter; policy accept;
+		ip saddr @lan4 return
+		ip6 saddr @lan6 return
+		tcp sport {{ 80, 443 }} tcp flags & (syn | ack) == syn | ack ct reply packets 1-3 queue flags bypass to {QNUM}
+		tcp sport {{ 80, 443 }} tcp flags & (fin | rst) != 0 queue flags bypass to {QNUM}
+	}}
+}}
+")
+    }
+
+    fn nft(script: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut c = Command::new("nft").args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("nft could not start (is nftables installed?): {e}"))?;
+        c.stdin.take().unwrap().write_all(script.as_bytes()).map_err(|e| e.to_string())?;
+        let o = c.wait_with_output().map_err(|e| e.to_string())?;
+        if o.status.success() { Ok(()) } else { Err(format!("nft: {}", String::from_utf8_lossy(&o.stderr).trim())) }
+    }
+
+    /// Puts the table in place, replacing any older copy in one transaction.
+    pub fn apply() -> Result<(), String> { nft(&format!("add table inet {TABLE}\ndelete table inet {TABLE}\n{}", ruleset())) }
+
+    pub fn remove() { let _ = nft(&format!("add table inet {TABLE}\ndelete table inet {TABLE}\n")); }
+
+    pub fn present() -> bool { crate::win::run_hidden("nft", &["list", "table", "inet", TABLE]) == 0 }
+}
+
+/// Runs zapret's nfqws as a child process that the kernel kills if the service dies (PR_SET_PDEATHSIG),
+/// with RustyDPI's nftables table feeding it.
+#[cfg(target_os = "linux")]
+pub struct NfqwsRunner { files: BypassFiles, child: Mutex<Option<Child>>, out: Arc<Mutex<String>>, args: Mutex<Vec<String>> }
+
+#[cfg(target_os = "linux")]
+impl NfqwsRunner {
+    pub fn new(files: BypassFiles) -> Self { NfqwsRunner { files, child: Mutex::new(None), out: Arc::new(Mutex::new(String::new())), args: Mutex::new(vec![]) } }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NfqwsRunner {
+    fn drop(&mut self) { self.stop(); }
+}
+
+#[cfg(target_os = "linux")]
+impl Runner for NfqwsRunner {
+    fn is_running(&self) -> bool {
+        let mut c = self.child.lock().unwrap();
+        matches!(c.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+    }
+
+    fn recent_output(&self) -> String { self.out.lock().unwrap().clone() }
+
+    fn start(&self, args: &[String]) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        self.stop();
+        for (n, h, _) in ZAPRET_FILES {
+            if !h.is_empty() && !self.files.zapret.join(n).exists() { return Err(format!("{n} is missing. Run rustydpi --repair.")); }
+        }
+        self.out.lock().unwrap().clear();
+        let mut cmd = Command::new(self.files.nfqws());
+        cmd.args(args).current_dir(&self.files.zapret).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // SAFETY: prctl is async-signal-safe and touches only this (forked) process.
+        unsafe { cmd.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); Ok(()) }); }
+        let mut child = cmd.spawn().map_err(|e| format!("nfqws could not start: {e}"))?;
+        capture_output(&mut child, &self.out);
+        // nfqws exits within a moment if the queue can't be bound or an option is wrong.
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Ok(Some(status)) = child.try_wait() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let out = self.recent_output();
+                let last: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                return Err(format!("nfqws stopped at once ({status}): {}", last[last.len().saturating_sub(4)..].join(" | ")));
+            }
+        }
+        if let Err(e) = nft::apply() { let _ = child.kill(); let _ = child.wait(); return Err(e); }
+        *self.child.lock().unwrap() = Some(child);
+        *self.args.lock().unwrap() = args.to_vec();
+        Ok(())
+    }
+
+    fn current_args(&self) -> Option<Vec<String>> { self.is_running().then(|| self.args.lock().unwrap().clone()) }
+
+    fn stop(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            nft::remove();
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -334,6 +503,7 @@ pub fn test_strategies(runner: &dyn Runner, prober: &dyn Prober, files: &BypassF
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn args_stay_on_steam_ports_and_lists() {
         let f = BypassFiles { zapret: r"C:\Program Files\RustyDPI\zapret".into(), lists: r"C:\ProgramData\RustyDPI\lists".into() };
@@ -419,6 +589,7 @@ mod tests {
     }
 
     /// Compiles the full filter (as winws assembles it) with the real WinDivert.dll; no admin needed.
+    #[cfg(windows)]
     #[test]
     fn filter_compiles_in_windivert() {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -440,6 +611,77 @@ mod tests {
         assert!(ok, "filter error at {pos}: {err}");
         let (bad, _, _) = compile("outbound and !(ip.TTL == 117)");
         assert!(!bad, "the compile check must be able to fail");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_args_use_the_queue_and_lists() {
+        let f = BypassFiles { zapret: "/opt/rustydpi/zapret".into(), lists: "/var/lib/rustydpi/lists".into() };
+        let a = build_args(find(Some("fake-split")).unwrap(), &f, &BTreeMap::new());
+        assert_eq!(a[0], format!("--qnum={}", nft::QNUM));
+        assert!(a.iter().any(|x| x == "--dpi-desync-fwmark=0x40000000"));
+        assert!(!a.iter().any(|x| x.starts_with("--wf-")));
+        assert_eq!(a.iter().filter(|x| x.starts_with("--hostlist=")).count(), 2);
+        assert!(a.iter().any(|x| x == "--dpi-desync-fake-tls=/opt/rustydpi/zapret/tls_clienthello_www_google_com.bin"));
+        let r = nft::ruleset();
+        assert!(r.contains(&format!("ip ttl {PROBE_TTL} return")) && r.contains(&format!("queue flags bypass to {}", nft::QNUM)));
+    }
+
+    /// Checks the ruleset with nft itself (`nft -c`), inside a throwaway user+network namespace so no
+    /// root is needed and the real firewall is never touched. Skipped where unshare or nft are missing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nft_ruleset_is_valid() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if !crate::win::which("nft") || !crate::win::which("unshare") { eprintln!("skipped: nft/unshare missing"); return; }
+        let Ok(mut c) = Command::new("unshare").args(["-rn", "nft", "-c", "-f", "-"]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn() else { return };
+        c.stdin.take().unwrap().write_all(nft::ruleset().as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        if err.contains("Operation not permitted") && !err.contains("Error: syntax") { eprintln!("skipped: no user namespaces"); return; }
+        assert!(o.status.success(), "{err}");
+    }
+
+    /// Every strategy's arguments, as the service builds them, pass nfqws' own parameter check
+    /// (`--dry-run`: parses and exits, no root or queue needed).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nfqws_accepts_every_strategy() {
+        let dir = std::env::temp_dir().join(format!("rdpi-nfqws-{}", std::process::id()));
+        extract(&dir).unwrap();
+        let f = BypassFiles { zapret: dir.clone(), lists: dir.join("lists") };
+        assert!(write_lists(&f, &["example.com".into()], &["example.org".into()]));
+        let all: BTreeMap<String, String> = STRATEGIES.iter().map(|s| (format!("{}.example", s.id), s.id.to_string())).collect();
+        for s in STRATEGIES {
+            for o in [BTreeMap::new(), all.clone()] {
+                let out = std::process::Command::new(f.nfqws()).args(build_args(s, &f, &o)).arg("--dry-run").output().unwrap();
+                assert!(out.status.success(), "{}: {}{}", s.id, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live, as root: starts the real runner (nfqws + RustyDPI's nftables table), fetches a site through
+    /// it, and checks that stopping leaves no table behind. `sudo -E cargo test --release bypass_live -- --ignored`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn bypass_live() {
+        assert!(crate::win::is_admin(), "run as root");
+        let dir = std::env::temp_dir().join(format!("rdpi-live-{}", std::process::id()));
+        extract(&dir).unwrap();
+        let f = BypassFiles { zapret: dir.clone(), lists: dir.join("lists") };
+        write_lists(&f, &["example.com".into()], &[]);
+        let r = NfqwsRunner::new(f.clone());
+        r.start(&build_args(find(Some("split-disorder")).unwrap(), &f, &BTreeMap::new())).unwrap();
+        assert!(r.is_running() && nft::present());
+        let ok = std::process::Command::new("curl").args(["-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://example.com/"]).output().unwrap();
+        let code = String::from_utf8_lossy(&ok.stdout).to_string();
+        r.stop();
+        assert!(!nft::present(), "table left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, "200", "{}", String::from_utf8_lossy(&ok.stderr));
     }
 
     #[test]

@@ -1,0 +1,23 @@
+post_install() {
+  systemctl daemon-reload
+  echo ">>> Start RustyDPI:  sudo systemctl enable --now rustydpi"
+  echo ">>> The tray starts at sign-in through /etc/xdg/autostart. If your desktop doesn't run"
+  echo ">>> XDG autostart, add 'rustydpi --tray' to its own autostart list."
+}
+
+post_upgrade() {
+  systemctl daemon-reload
+  systemctl try-restart rustydpi.service
+}
+
+pre_remove() {
+  # Takes RustyDPI's entries out of /etc/hosts and removes its firewall table before the files go.
+  systemctl disable --now rustydpi.service 2>/dev/null
+  nft delete table inet rustydpi 2>/dev/null
+  /opt/rustydpi/rustydpi --unpin 2>/dev/null || true
+}
+
+post_remove() {
+  systemctl daemon-reload
+  echo ">>> Settings and the log are kept in /var/lib/rustydpi; delete it to remove them."
+}

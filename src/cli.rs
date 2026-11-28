@@ -8,6 +8,7 @@ use crate::paths::{Log, Paths};
 use crate::probe::HttpsProber;
 use std::time::Duration;
 
+#[cfg(windows)]
 const HELP: &str = "RustyDPI 4 - unblocks websites and Steam where they're blocked.
 
   RustyDPI.exe              open the window
@@ -20,6 +21,21 @@ const HELP: &str = "RustyDPI 4 - unblocks websites and Steam where they're block
   --restart-steam [--force] restart the Steam client (refuses while a game runs, unless --force)
   --unpin                   remove RustyDPI's entries from the hosts file (admin)
   --install / --uninstall   install or remove RustyDPI (admin)
+";
+#[cfg(not(windows))]
+const HELP: &str = "RustyDPI 4 - unblocks websites and Steam where they're blocked.
+
+  rustydpi                  open the window
+  --tray                    the tray icon (started at sign-in)
+  --status                  last check and current routes
+  --check [--full]          ask the service to check now (--full re-checks everything)
+  --retest                  ask the service to find the best bypass strategy again
+  --dry-run                 check here and show what would change (changes nothing)
+  --test                    probe every known server and print a speed table
+  --diagnose                run the diagnosis and print it
+  --restart-steam [--force] restart the Steam client (refuses while a game runs, unless --force)
+  --unpin                   remove RustyDPI's entries from the hosts file (root)
+  --install / --uninstall   install or remove RustyDPI (root)
 ";
 
 /// The CLI never starts winws: only the service does.
@@ -54,6 +70,12 @@ pub fn run(args: &[String]) -> i32 {
             else { let c = crate::win::run_elevated("--uninstall"); say(if c == 0 { "RustyDPI was removed." } else { "Uninstall was cancelled." }); c }
         }
         "--repair" => crate::installer::repair(&say),
+        // For distribution packages: lay the installed files out under a directory ($pkgdir).
+        #[cfg(target_os = "linux")]
+        "--stage" => match args.get(1) {
+            Some(d) => crate::installer::stage(std::path::Path::new(d), &say),
+            None => { say("usage: rustydpi --stage <directory>"); 2 }
+        },
         "--hosts-writable" => crate::installer::hosts_writable(),
         "--stop-other-bypass" => crate::installer::stop_other_bypass(&say),
         "--status" => {

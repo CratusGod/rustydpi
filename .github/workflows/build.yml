@@ -7,7 +7,7 @@ on:
 permissions:
   contents: write
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +23,47 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target\release\rustydpi.exe dist\RustyDPI.exe
-          (Get-FileHash dist\RustyDPI.exe -Algorithm SHA256).Hash.ToLower() + '  RustyDPI.exe' | Set-Content dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    # The oldest supported runner: a binary linked against its glibc runs on current distributions too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables libxkbcommon-dev libfontconfig1-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+      - name: Fetch zapret (official release, hash-checked)
+        run: tools/fetch-zapret.sh
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/rustydpi dist/rustydpi-linux-x86_64
+          strip dist/rustydpi-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum RustyDPI.exe rustydpi-linux-x86_64 > SHA256SUMS.txt && cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: RustyDPI
@@ -32,4 +72,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create ${{ github.ref_name }} dist/RustyDPI.exe dist/SHA256SUMS.txt --title "RustyDPI ${{ github.ref_name }}" --generate-notes
+        run: gh release create ${{ github.ref_name }} dist/RustyDPI.exe dist/rustydpi-linux-x86_64 dist/SHA256SUMS.txt --repo ${{ github.repository }} --title "RustyDPI ${{ github.ref_name }}" --generate-notes
